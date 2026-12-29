@@ -119,3 +119,13 @@ requirements.txt     Python dependencies
 - Foilcraft uses its own pure-NumPy implementations for splines, smoothing and connected-component labelling; SciPy, matplotlib and OpenCV are not required.
 - User data location on installed builds: `%LOCALAPPDATA%\Foilcraft\data\`.
 - **License:** Foilcraft is released under the GNU General Public License v2.0 (GPL-2.0), in accordance with the bundled XFOIL 6.94 (GPLv2) and PySide6 (LGPLv3). See [LICENSE](LICENSE) for the full license text.
+- Foilcraft is based on the 1997 -2015 Software "Profili 2.0", which is no longer marketed or sold, and uses it's airfoils and polars.
+
+
+Third-Party Content & Attribution
+
+Any third-party libraries, code snippets, media, or references included in this project are used under their respective open-source licenses, with permission, or under fair use/dealing principles for educational, research, or commentary purposes. Proper attribution is provided where applicable in the source files or LICENSE/NOTICE documentation.
+
+Notice & Takedown Procedure
+
+We respect the intellectual property rights of others and have no intention of infringing upon any copyrights or trademarks. If you believe that any content in this repository belongs to you and has been used without proper authorization or attribution, please contact us directly before initiating a formal takedown request.
