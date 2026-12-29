@@ -1,0 +1,13 @@
+numpy>=1.26
+ezdxf>=1.0
+PySide6>=6.6
+pyqtgraph>=0.13
+pyodbc>=5.0
+Pillow>=9.0
+# Note: scipy, matplotlib and opencv are intentionally NOT required.
+# Splines/smoothing/connected-components live in utils/math_utils.py (pure NumPy)
+# and 1:1 PDF export uses PySide6 QtGui QPdfWriter.
+
+# development / packaging (optional)
+pytest>=8.0
+pyinstaller>=6.0

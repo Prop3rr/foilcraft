@@ -1,0 +1,36 @@
+# --- PyInstaller / build outputs -------------------------------------------
+dist/
+dist_staging/
+build/
+*.spec
+!Foilcraft.spec
+*.log
+
+# --- Local legacy reference installations (not part of the public repo) ----
+Legacy_*/
+
+# --- Reference screenshots / scratch folders / internal notes --------------
+Reference_ui/
+imagery/
+Agents.md
+
+# --- Python caches and virtual environments --------------------------------
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.venv/
+venv/
+env/
+*.egg-info/
+
+# --- Generated screenshots, runtime settings, temporary test files ---------
+data/gui_*.png
+data/exports/
+data/xfoil_settings.json
+*.dxf
+*.tmp
+*.bak
+*.orig
+Thumbs.db
+.DS_Store
