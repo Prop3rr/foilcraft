@@ -148,8 +148,8 @@ def verify(dist_dir: Path, exe_path: Path) -> dict:
     problems = []
     if not report.get("frozen"):
         problems.append("process is not frozen")
-    if int(report.get("airfoils") or 0) < 2202:
-        problems.append(f"expected >=2202 airfoils, got {report.get('airfoils')}")
+    if int(report.get("airfoils") or 0) < 631:
+        problems.append(f"expected >=631 airfoils, got {report.get('airfoils')}")
     if int(report.get("polars") or 0) < 1:
         problems.append(f"legacy polars not found in bundled DB: {report.get('polars')}")
     if not report.get("xfoil_found"):

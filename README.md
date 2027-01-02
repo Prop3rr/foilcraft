@@ -20,7 +20,7 @@ No Python installation is required. The app keeps your custom airfoils, polars, 
 ## Features
 
 ### Airfoil database and management
-- Searchable, sortable database of **2,200+ airfoils** and **44,000+ legacy polars**
+- Searchable, sortable database of **631 airfoils** and **12,500+ polars**
 - Multi-column list with **Name, Max Thickness % and Max Camber %** and click-to-sort headers (numeric sorting for thickness/camber)
 - Live grouped airfoil preview with thickness, camber, maximum-thickness/camber positions and trailing-edge gap readouts
 - Multi-selection (Shift/Ctrl) with **Delete** key support and cascading removal of associated polars
