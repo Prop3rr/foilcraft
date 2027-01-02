@@ -145,12 +145,11 @@ APP_VERSION = "1.1.0"
 SIMILAR_LIMIT = 20
 
 #: Default XFOIL flow conditions for batch polar generation.
-BATCH_POLAR_REYNOLDS = 200_000.0
 BATCH_POLAR_ALPHA_START = -8.0
 BATCH_POLAR_ALPHA_END = 13.0
 BATCH_POLAR_ALPHA_STEP = 0.5
-#: Reynolds-number sweep used when the user accepts post-import polar generation.
-IMPORT_POLAR_REYNOLDS: tuple[int, ...] = (
+#: Standard Reynolds-number sweep used for post-import and missing-polar batches.
+STANDARD_POLAR_REYNOLDS: tuple[int, ...] = (
     30_000,
     40_000,
     50_000,
@@ -628,8 +627,8 @@ class MainWindow(QMainWindow):
             self._generate_missing_polars,
         )
         self.act_generate_missing_polars.setToolTip(
-            "Find every airfoil with zero saved polars and compute one XFoil polar for "
-            "each in the background"
+            "Find every airfoil with zero saved polars and compute XFoil polars at all "
+            "20 standard Reynolds numbers for each in the background"
         )
         self._polar_actions = [
             self.act_polar_direct,
@@ -1623,14 +1622,14 @@ class MainWindow(QMainWindow):
             question = (
                 f"Generate XFOIL polars for the {len(imported)} newly imported airfoils?"
             )
-        re_low = min(IMPORT_POLAR_REYNOLDS)
-        re_high = max(IMPORT_POLAR_REYNOLDS)
+        re_low = min(STANDARD_POLAR_REYNOLDS)
+        re_high = max(STANDARD_POLAR_REYNOLDS)
         answer = QMessageBox.question(
             self,
             "Generate polars",
             question
             + f"\n\nXFoil will run in the background (cancellable) for all "
-            f"{len(IMPORT_POLAR_REYNOLDS)} Reynolds numbers from "
+            f"{len(STANDARD_POLAR_REYNOLDS)} Reynolds numbers from "
             f"{re_low:,} to {re_high:,} (alpha "
             f"{BATCH_POLAR_ALPHA_START:g}…{BATCH_POLAR_ALPHA_END:g} "
             f"step {BATCH_POLAR_ALPHA_STEP:g}) and save every resulting polar "
@@ -1639,7 +1638,9 @@ class MainWindow(QMainWindow):
             QMessageBox.StandardButton.Yes,
         )
         if answer == QMessageBox.StandardButton.Yes:
-            self._start_batch_polars(imported, reynolds_list=IMPORT_POLAR_REYNOLDS)
+            self._start_batch_polars(
+                imported, reynolds_list=STANDARD_POLAR_REYNOLDS
+            )
 
     def _import_file(
         self, path: str | Path | None = None, *, extension: str | None = None
@@ -1850,7 +1851,7 @@ class MainWindow(QMainWindow):
 
     # -------------------------------------------------- batch polar workers --
     def _generate_missing_polars(self) -> None:
-        """Find airfoils with zero saved polars and compute one for each."""
+        """Find airfoils with zero saved polars and compute the full Re sweep."""
         if self._conn is None:
             return
         missing = db.list_airfoils_without_polars(self._conn)
@@ -1861,18 +1862,23 @@ class MainWindow(QMainWindow):
                 "Every airfoil in the database already has at least one saved polar.",
             )
             return
+        re_low = min(STANDARD_POLAR_REYNOLDS)
+        re_high = max(STANDARD_POLAR_REYNOLDS)
         answer = QMessageBox.question(
             self,
             "Generate Missing Polars",
             f"{len(missing)} airfoil(s) have no saved polars.\n\n"
-            "Compute one XFoil polar for each in the background? The job can be "
-            "cancelled from the progress dialog.",
+            f"Compute XFoil polars for all {len(STANDARD_POLAR_REYNOLDS)} Reynolds "
+            f"numbers from {re_low:,} to {re_high:,} for each airfoil in the "
+            "background? The job can be cancelled from the progress dialog.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.Yes,
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
-        self._start_batch_polars([a.id for a in missing])
+        self._start_batch_polars(
+            [a.id for a in missing], reynolds_list=STANDARD_POLAR_REYNOLDS
+        )
 
     def _start_batch_polars(
         self,
@@ -1900,11 +1906,14 @@ class MainWindow(QMainWindow):
             )
             return
         settings = load_xfoil_settings(xfoil_settings_path())
-        re_values = (
-            [float(v) for v in reynolds_list]
-            if reynolds_list is not None
-            else [BATCH_POLAR_REYNOLDS]
-        )
+        re_values = [
+            float(v)
+            for v in (
+                reynolds_list
+                if reynolds_list is not None
+                else STANDARD_POLAR_REYNOLDS
+            )
+        ]
         total = len(airfoil_ids) * len(re_values)
         progress = QProgressDialog(
             "Preparing batch polar generation…", "Cancel", 0, total, self
@@ -1957,7 +1966,7 @@ class MainWindow(QMainWindow):
             worker.requestInterruption()
         progress = self._batch_progress
         if progress is not None:
-            progress.setLabelText("Cancelling after the current airfoil…")
+            progress.setLabelText("Cancelling after the current polar…")
 
     def _on_batch_finished(
         self, computed: int, failed: int, cancelled: bool, failures: object

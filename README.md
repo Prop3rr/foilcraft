@@ -43,7 +43,7 @@ No Python installation is required. The app keeps your custom airfoils, polars, 
 ### XFOIL polar analysis and charts
 - Bundled **`Xfoil.exe`** runner with configurable iterations, Mach, Ncrit, VACC and timeout settings
 - **Calculate New Polar** across multiple Reynolds numbers in one batch
-- **Generate Missing Polars...** finds airfoils with zero saved polars and computes them in a cancellable background batch
+- **Generate Missing Polars...** finds airfoils with zero saved polars and computes all 20 standard Reynolds numbers (30,000–500,000) for each in a cancellable background batch
 - Optional post-import XFOIL polar generation for newly imported airfoils across all 20 Reynolds numbers from 30,000 to 500,000, with live airfoil/Reynolds progress and automatic database saving
 - Polar viewer with interactive **pyqtgraph** charts: drag polar Cl(Cd), lift Cl(α), moment Cm(α) and glide ratio Cl/Cd(α)
 - **Type 2**: different airfoils at the same Reynolds number

@@ -120,7 +120,7 @@ class BatchPolarWorker(QThread):
                             alpha_end=self.alpha_end,
                             alpha_step=self.alpha_step,
                             polar_type=1,
-                            iterations=int(max(self.settings.iterations, 10)),
+                            iterations=int(max(self.settings.iterations, 50)),
                             timeout_s=float(self.settings.timeout_s),
                             airfoil_name=name,
                             vacc=(

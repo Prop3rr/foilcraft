@@ -10,11 +10,11 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PySide6.QtCore import Qt  # noqa: E402
-from PySide6.QtWidgets import QApplication  # noqa: E402
+from PySide6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
 from src import db  # noqa: E402
 from src.dialogs import ProcessDialog  # noqa: E402
-from src.geometry import SimilarityResult, normalize_airfoil  # noqa: E402
+from src.geometry import SimilarityResult, generate_naca4, normalize_airfoil  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -102,3 +102,37 @@ def test_process_dialog_uses_position_sliders_with_live_preview(app):
     assert not np.allclose(before, after)
     assert dlg._modified.max_thickness_pct == pytest.approx(geom.max_thickness_pct, abs=0.2)
     dlg.close()
+
+
+def test_generate_missing_polars_uses_full_reynolds_sweep(tmp_path, app, monkeypatch):
+    from src.main import MainWindow, STANDARD_POLAR_REYNOLDS
+
+    dbfile = tmp_path / "missing.db"
+    conn = db.connect(dbfile)
+    conn.executescript(db.SCHEMA_SQL)
+    conn.executescript(db.POLAR_SCHEMA_SQL)
+    geom = generate_naca4(2.0, 4.0, 12.0)
+    aid = db.create_airfoil(conn, "Missing Polars", None, geom)
+    conn.commit()
+    conn.close()
+
+    win = MainWindow(dbfile)
+    try:
+        captured = {}
+
+        def fake_start(ids, *, reynolds_list=None):
+            captured["ids"] = list(ids)
+            captured["reynolds"] = list(reynolds_list or [])
+
+        monkeypatch.setattr(
+            QMessageBox,
+            "question",
+            staticmethod(lambda *args, **kwargs: QMessageBox.StandardButton.Yes),
+        )
+        monkeypatch.setattr(win, "_start_batch_polars", fake_start)
+        win._generate_missing_polars()
+        assert captured["ids"] == [aid]
+        assert captured["reynolds"] == [float(v) for v in STANDARD_POLAR_REYNOLDS]
+        assert len(captured["reynolds"]) == 20
+    finally:
+        win.close()
