@@ -116,3 +116,43 @@ def test_unique_name_and_search(conn):
     found = db.search_airfoils(conn, "first note")
     assert [a.name for a in found] == ["Alpha"]
     assert len(db.search_airfoils(conn, "alpha")) == 2
+
+
+def test_delete_airfoil_cascades_to_polars_and_points(conn):
+    conn.executescript(db.POLAR_SCHEMA_SQL)
+    g = make_geom()
+    aid = db.create_airfoil(conn, "Polar host", None, g)
+    pid = db.save_polar(
+        conn,
+        aid,
+        "Polar host Re 200k",
+        [(0.0, 0.2, 0.01), (1.0, 0.4, 0.012)],
+        reynolds=200_000.0,
+    )
+    assert db.count_polars(conn) == 1
+    db.delete_airfoil(conn, aid)
+    assert db.get_airfoil(conn, aid) is None
+    assert conn.execute("SELECT COUNT(*) FROM polars WHERE id = ?", (pid,)).fetchone()[0] == 0
+    assert (
+        conn.execute("SELECT COUNT(*) FROM polar_points WHERE polar_id = ?", (pid,)).fetchone()[0]
+        == 0
+    )
+
+
+def test_bulk_delete_and_airfoils_without_polars(conn):
+    conn.executescript(db.POLAR_SCHEMA_SQL)
+    g = make_geom()
+    ids = [db.create_airfoil(conn, f"Section {i}", None, g) for i in range(4)]
+    db.save_polar(conn, ids[0], "Section 0 polar", [(0.0, 0.2, 0.01)], reynolds=100_000.0)
+    db.save_polar(conn, ids[2], "Section 2 polar", [(0.0, 0.2, 0.01)], reynolds=100_000.0)
+
+    without = db.list_airfoils_without_polars(conn)
+    assert {a.id for a in without} == {ids[1], ids[3]}
+
+    removed = db.delete_airfoils(conn, [ids[0], ids[1], 999_999])
+    assert removed == 2
+    assert db.get_airfoil(conn, ids[0]) is None
+    assert db.get_airfoil(conn, ids[1]) is None
+    assert db.count_polars(conn) == 1
+    assert {a.id for a in db.list_airfoils_without_polars(conn)} == {ids[3]}
+    assert db.delete_airfoils(conn, []) == 0

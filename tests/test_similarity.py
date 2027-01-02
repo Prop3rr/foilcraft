@@ -13,6 +13,7 @@ from src.geometry import (
     rank_similar_airfoils,
     signature_from_normalized,
     signature_from_selig,
+    similarity_percentage,
 )
 
 
@@ -40,6 +41,16 @@ def test_identical_airfoils_have_zero_distance():
     assert res.thickness_diff_pct == pytest.approx(0.0, abs=1e-12)
     assert res.camber_diff_pct == pytest.approx(0.0, abs=1e-12)
     assert res.score == pytest.approx(0.0, abs=1e-12)
+    assert similarity_percentage(res) == pytest.approx(100.0, abs=1e-9)
+
+
+def test_similarity_percentage_is_bounded_and_monotonic():
+    base = sig(0.02, 0.4, 0.12)
+    near = airfoil_similarity(base, sig(0.021, 0.4, 0.121))
+    far = airfoil_similarity(base, sig(0.06, 0.4, 0.20))
+    near_pct = similarity_percentage(near)
+    far_pct = similarity_percentage(far)
+    assert 0.0 <= far_pct < near_pct < 100.0
 
 
 def test_rmse_and_score_formula_are_exact_for_simple_signatures():

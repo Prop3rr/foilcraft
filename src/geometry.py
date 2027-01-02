@@ -65,6 +65,7 @@ __all__ = [
     "signature_from_normalized",
     "signature_from_selig",
     "airfoil_similarity",
+    "similarity_percentage",
     "rank_similar_airfoils",
     "scale_thickness",
     "scale_camber",
@@ -423,6 +424,18 @@ def airfoil_similarity(
         camber_diff_pct=camber_diff,
         score=float(score),
     )
+
+
+def similarity_percentage(result: SimilarityResult) -> float:
+    """Map a similarity distance to a 0–100 % resemblance (100 % = identical).
+
+    The combined score is an absolute surface-distance measure in chord units
+    (plus weighted thickness/camber differences).  An exponential decay gives a
+    readable percentage that is 100 % for identical shapes and falls smoothly
+    for increasingly different airfoils (e.g. score 0.0057 → 94.5 %).
+    """
+    score = max(0.0, float(result.score))
+    return float(100.0 * math.exp(-10.0 * score))
 
 
 def rank_similar_airfoils(

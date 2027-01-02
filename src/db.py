@@ -397,11 +397,38 @@ def duplicate_airfoil(
     return new_id
 
 
+def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (name,)
+        ).fetchone()
+        is not None
+    )
+
+
+def _delete_airfoil_rows(conn: sqlite3.Connection, airfoil_id: int) -> None:
+    """Delete one airfoil and everything that references it (caller transaction)."""
+    # Explicit cascade so deletion also works on connections where
+    # ``PRAGMA foreign_keys`` was not enabled or on older database copies.
+    if _table_exists(conn, "polars"):
+        if _table_exists(conn, "polar_points"):
+            conn.execute(
+                "DELETE FROM polar_points WHERE polar_id IN "
+                "(SELECT id FROM polars WHERE airfoil_id = ?)",
+                (airfoil_id,),
+            )
+        conn.execute("DELETE FROM polars WHERE airfoil_id = ?", (airfoil_id,))
+    conn.execute("DELETE FROM coordinates WHERE airfoil_id = ?", (airfoil_id,))
+    conn.execute("DELETE FROM airfoils WHERE id = ?", (airfoil_id,))
+
+
 def delete_airfoil(conn: sqlite3.Connection, airfoil_id: int) -> None:
-    """Delete any airfoil (and its coordinates) from the SQLite database.
+    """Delete any airfoil, its coordinates and all associated polars.
 
     The legacy source database is never modified; deleting a base-library row
-    only affects the local ``data/airfoils.db`` copy.
+    only affects the local ``data/airfoils.db`` copy.  Associated polar headers
+    and polar points are removed in the same transaction (explicit cascade plus
+    the schema's ``ON DELETE CASCADE`` foreign keys).
     """
     row = conn.execute(
         "SELECT id FROM airfoils WHERE id = ?", (airfoil_id,)
@@ -409,8 +436,38 @@ def delete_airfoil(conn: sqlite3.Connection, airfoil_id: int) -> None:
     if row is None:
         raise KeyError(f"airfoil {airfoil_id} not found")
     with conn:
-        conn.execute("DELETE FROM coordinates WHERE airfoil_id = ?", (airfoil_id,))
-        conn.execute("DELETE FROM airfoils WHERE id = ?", (airfoil_id,))
+        _delete_airfoil_rows(conn, int(airfoil_id))
+
+
+def delete_airfoils(conn: sqlite3.Connection, airfoil_ids: list[int]) -> int:
+    """Delete several airfoils (and their polars) atomically; return count removed."""
+    ids = [int(v) for v in airfoil_ids]
+    if not ids:
+        return 0
+    existing = [
+        aid
+        for aid in ids
+        if conn.execute("SELECT 1 FROM airfoils WHERE id = ?", (aid,)).fetchone() is not None
+    ]
+    if not existing:
+        return 0
+    with conn:
+        for aid in existing:
+            _delete_airfoil_rows(conn, aid)
+    return len(existing)
+
+
+def list_airfoils_without_polars(conn: sqlite3.Connection) -> list[AirfoilSummary]:
+    """Return every airfoil that has no rows in the ``polars`` table."""
+    if _table_exists(conn, "polars"):
+        where = "WHERE NOT EXISTS (SELECT 1 FROM polars p WHERE p.airfoil_id = airfoils.id)"
+    else:
+        where = ""
+    rows = conn.execute(
+        f"SELECT {SUMMARY_COLUMNS} FROM airfoils {where} "
+        "ORDER BY name COLLATE NOCASE, id"
+    ).fetchall()
+    return [_row_to_summary(r) for r in rows]
 
 
 # --------------------------------------------------------------------------- #

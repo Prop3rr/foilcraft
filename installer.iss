@@ -8,7 +8,7 @@
 ; (or open installer.iss in Inno Setup Compiler and press F9)
 
 #define MyAppName "Foilcraft"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "Foilcraft"
 #define MyAppExeName "Foilcraft.exe"
 #define MyAppDir "dist\Foilcraft"

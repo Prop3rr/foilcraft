@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QSlider,
     QSpinBox,
@@ -308,6 +309,70 @@ class ImportDialog(QDialog):
 
 
 # --------------------------------------------------------------------------- #
+# F2 quick edit dialog (name + note in one place)
+# --------------------------------------------------------------------------- #
+class QuickEditDialog(QDialog):
+    """Edit an airfoil's name and note together (F2 quick edit)."""
+
+    def __init__(
+        self,
+        parent: QWidget | None,
+        name: str,
+        note: str | None,
+        existing_names: set[str],
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Quick edit airfoil")
+        self.setMinimumWidth(500)
+        self._original_name = name
+        self._existing_lower = {n.lower() for n in existing_names}
+        self._existing_lower.discard(name.lower())
+
+        root = QVBoxLayout(self)
+        title = QLabel("Edit airfoil name and note", self)
+        _bold(title, 3)
+        root.addWidget(title)
+
+        form = QFormLayout()
+        self.name_edit = QLineEdit(name, self)
+        self.name_edit.setPlaceholderText("Airfoil name")
+        self.note_edit = QPlainTextEdit(self)
+        self.note_edit.setPlainText(note or "")
+        self.note_edit.setPlaceholderText("Optional note (can span multiple lines)")
+        self.note_edit.setMinimumHeight(130)
+        form.addRow("Airfoil name:", self.name_edit)
+        form.addRow("Note:", self.note_edit)
+        root.addLayout(form)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel, self
+        )
+        buttons.button(QDialogButtonBox.StandardButton.Ok).setText("Save")
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        root.addWidget(buttons)
+
+    def accept(self) -> None:  # noqa: D401
+        name = " ".join(self.name_edit.text().split())
+        if not name:
+            QMessageBox.warning(self, "Name required", "Please enter an airfoil name.")
+            return
+        if name.lower() in self._existing_lower:
+            QMessageBox.warning(
+                self,
+                "Duplicate name",
+                f"An airfoil named {name!r} already exists. Choose another name.",
+            )
+            return
+        super().accept()
+
+    def values(self) -> tuple[str, str]:
+        name = " ".join(self.name_edit.text().split())
+        note = self.note_edit.toPlainText().strip()
+        return name, note
+
+
+# --------------------------------------------------------------------------- #
 # Process (modify airfoil) dialog with live overlay preview
 # --------------------------------------------------------------------------- #
 class ProcessDialog(QDialog):
@@ -374,35 +439,29 @@ class ProcessDialog(QDialog):
         controls.addWidget(dim_box)
 
         pos_box = QGroupBox("Peak positions (from leading edge)", self)
-        pos_form = QFormLayout(pos_box)
+        pos_grid = QGridLayout(pos_box)
+        pos_grid.setColumnStretch(1, 1)
         camber_pos_default = (
             base_geom.max_camber_x_pct if base_geom.max_camber_pct > 0.05 else 40.0
         )
-
-        def _pos_spin(value: float) -> QDoubleSpinBox:
-            sp = QDoubleSpinBox(self)
-            sp.setRange(1.0, 99.0)
-            sp.setDecimals(1)
-            sp.setSingleStep(0.5)
-            sp.setSuffix(" % of chord")
-            sp.setValue(min(max(float(value), 1.0), 99.0))
-            sp.setMinimumWidth(110)
-            return sp
-
-        self.thickness_pos_spin = _pos_spin(base_geom.max_thickness_x_pct)
-        self.thickness_pos_spin.setToolTip(
+        self.thickness_pos_slider, self.thickness_pos_readout = self._add_position_slider_row(
+            pos_grid,
+            0,
+            "Max thickness position:",
+            base_geom.max_thickness_x_pct,
             "Position of maximum thickness, as a percentage of the chord measured from "
             "the leading edge (1–99 %). Only the thickness distribution is shifted; "
-            "the camber line stays unchanged."
+            "the camber line stays unchanged.",
         )
-        self.camber_pos_spin = _pos_spin(camber_pos_default)
-        self.camber_pos_spin.setToolTip(
+        self.camber_pos_slider, self.camber_pos_readout = self._add_position_slider_row(
+            pos_grid,
+            1,
+            "Max camber position:",
+            camber_pos_default,
             "Position of maximum camber, as a percentage of the chord measured from the "
             "leading edge (1–99 %). Only the mean camber line is shifted; the thickness "
-            "distribution stays unchanged. Symmetric sections (0 % camber) are unaffected."
+            "distribution stays unchanged. Symmetric sections (0 % camber) are unaffected.",
         )
-        pos_form.addRow("Max thickness position:", self.thickness_pos_spin)
-        pos_form.addRow("Max camber position:", self.camber_pos_spin)
         controls.addWidget(pos_box)
 
         te_box = QGroupBox("Trailing edge", self)
@@ -416,7 +475,7 @@ class ProcessDialog(QDialog):
         self.te_gap_spin.setToolTip(
             "Target trailing-edge gap in % of chord. Set to 0 for a sharp, closed trailing edge."
         )
-        te_form.addRow("Gap / thickness:", self.te_gap_spin)
+        te_form.addRow("TE thickness:", self.te_gap_spin)
         controls.addWidget(te_box)
 
         smooth_box = QGroupBox("Smoothing", self)
@@ -465,14 +524,40 @@ class ProcessDialog(QDialog):
         for widget in (
             self.thickness_spin,
             self.camber_spin,
-            self.thickness_pos_spin,
-            self.camber_pos_spin,
             self.te_gap_spin,
             self.smooth_passes_spin,
             self.smooth_strength_spin,
         ):
             widget.valueChanged.connect(self._update_preview)
+        # Peak-position sliders recalculate the geometry and refresh the pyqtgraph
+        # overlay immediately while dragging.
+        self.thickness_pos_slider.valueChanged.connect(self._update_preview)
+        self.camber_pos_slider.valueChanged.connect(self._update_preview)
         self._update_preview()
+
+    @staticmethod
+    def _add_position_slider_row(
+        grid: QGridLayout,
+        row: int,
+        label: str,
+        value: float,
+        tooltip: str,
+    ) -> tuple[QSlider, QLabel]:
+        """Position slider in tenths of a % chord (range 1.0–99.0 %)."""
+        slider = QSlider(Qt.Orientation.Horizontal)
+        slider.setRange(10, 990)
+        slider.setSingleStep(5)
+        slider.setPageStep(50)
+        clamped = min(max(float(value), 1.0), 99.0)
+        slider.setValue(int(round(clamped * 10.0)))
+        slider.setToolTip(tooltip)
+        readout = QLabel(f"{clamped:.1f} %", grid.parentWidget())
+        readout.setMinimumWidth(64)
+        readout.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        grid.addWidget(QLabel(label, grid.parentWidget()), row, 0)
+        grid.addWidget(slider, row, 1)
+        grid.addWidget(readout, row, 2)
+        return slider, readout
 
     @staticmethod
     def _add_slider_row(
@@ -500,27 +585,43 @@ class ProcessDialog(QDialog):
         grid.addWidget(spin, row, 2)
         return spin, slider
 
+    def _thickness_pos_pct(self) -> float:
+        return float(self.thickness_pos_slider.value()) / 10.0
+
+    def _camber_pos_pct(self) -> float:
+        return float(self.camber_pos_slider.value()) / 10.0
+
     def _reset(self) -> None:
         self.thickness_spin.setValue(100.0)
         self.camber_spin.setValue(100.0)
-        self.thickness_pos_spin.setValue(
-            min(max(float(self._base_geom.max_thickness_x_pct), 1.0), 99.0)
+        self.thickness_pos_slider.setValue(
+            int(
+                round(
+                    min(max(float(self._base_geom.max_thickness_x_pct), 1.0), 99.0) * 10.0
+                )
+            )
         )
         camber_pos = (
             self._base_geom.max_camber_x_pct if self._base_geom.max_camber_pct > 0.05 else 40.0
         )
-        self.camber_pos_spin.setValue(min(max(float(camber_pos), 1.0), 99.0))
+        self.camber_pos_slider.setValue(
+            int(round(min(max(float(camber_pos), 1.0), 99.0) * 10.0))
+        )
         self.te_gap_spin.setValue(min(max(self._base_geom.te_gap_pct, 0.0), 25.0))
         self.smooth_passes_spin.setValue(0)
         self.smooth_strength_spin.setValue(0.50)
 
     def _update_preview(self, *_args) -> None:
+        thickness_pos = self._thickness_pos_pct()
+        camber_pos = self._camber_pos_pct()
+        self.thickness_pos_readout.setText(f"{thickness_pos:.1f} %")
+        self.camber_pos_readout.setText(f"{camber_pos:.1f} %")
         self._modified = modify_airfoil(
             self._base_geom,
             thickness_scale_pct=float(self.thickness_spin.value()),
             camber_scale_pct=float(self.camber_spin.value()),
-            thickness_pos_pct=float(self.thickness_pos_spin.value()),
-            camber_pos_pct=float(self.camber_pos_spin.value()),
+            thickness_pos_pct=thickness_pos,
+            camber_pos_pct=camber_pos,
             te_gap_pct=float(self.te_gap_spin.value()),
             smooth_strength=float(self.smooth_strength_spin.value()),
             smooth_passes=int(self.smooth_passes_spin.value()),

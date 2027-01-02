@@ -21,15 +21,19 @@ No Python installation is required. The app keeps your custom airfoils, polars, 
 
 ### Airfoil database and management
 - Searchable, sortable database of **2,200+ airfoils** and **44,000+ legacy polars**
-- Live airfoil preview with thickness, camber, maximum-thickness/camber positions and trailing-edge gap readouts
+- Multi-column list with **Name, Max Thickness % and Max Camber %** and click-to-sort headers (numeric sorting for thickness/camber)
+- Live grouped airfoil preview with thickness, camber, maximum-thickness/camber positions and trailing-edge gap readouts
+- Multi-selection (Shift/Ctrl) with **Delete** key support and cascading removal of associated polars
+- **F2 quick edit** for airfoil name and note in one dialog
 - Create, clone, rename, delete, annotate and compare airfoils
-- Parameter filtering and geometric similarity matching
-- Import/export: Selig `.dat`, Lednicer `.cor`, `.pro`, `.koo`, `.txt` and DXF outline
+- Parameter filtering and geometric similarity matching with resemblance percentage shown in the list
+- Unified **Import Airfoil(s)...** (multi-file Selig `.dat`, Lednicer `.cor`, `.pro`, `.koo`, raster images) and **Export Airfoil...** (`.dat`, `.cor`, `.pro`, `.koo`, `.txt`) plus DXF outline export
 - Custom airfoil and polar storage in a local SQLite database
 
 ### Geometry and process tools
 - Parametric target modifications (thickness, camber, leading edge, trailing edge)
 - Graphical draggable upper/lower surface and thickness/camber spline editors
+- Shape modification dialog with live-preview sliders for thickness/camber scale and max-thickness/max-camber positions
 - Repanelling, chord adjustment, trailing-edge gap control and panel-distribution smoothing
 - Savitzky-Golay and cubic smoothing-spline filters with pure-NumPy math helpers
 - Roughness analysis with curvature and |Δ²y| curves
@@ -39,6 +43,8 @@ No Python installation is required. The app keeps your custom airfoils, polars, 
 ### XFOIL polar analysis and charts
 - Bundled **`Xfoil.exe`** runner with configurable iterations, Mach, Ncrit, VACC and timeout settings
 - **Calculate New Polar** across multiple Reynolds numbers in one batch
+- **Generate Missing Polars...** finds airfoils with zero saved polars and computes them in a cancellable background batch
+- Optional post-import XFOIL polar generation for newly imported airfoils
 - Polar viewer with interactive **pyqtgraph** charts: drag polar Cl(Cd), lift Cl(α), moment Cm(α) and glide ratio Cl/Cd(α)
 - **Type 2**: different airfoils at the same Reynolds number
 - **Type 3**: one airfoil across selected Reynolds numbers and alpha values

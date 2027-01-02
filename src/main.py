@@ -5,13 +5,14 @@ Run with:
     python src/main.py
     python src/main.py --db data/airfoils.db
 
-Layout follows the classic "Airfoils management" screen:
+Layout follows the "Airfoils management" screen:
 
-* Left  : two-column table (Name | Note), sorting dropdown, live count
-* Right : selected-airfoil preview (locked aspect ratio) with exact thickness /
-          camber readout, instant name/note search, advanced parameter filter,
-          geometric similarity matcher and the rib/template action button
-* Menu  : Management, Import, Export, Process
+* Left  : multi-selection table (Name | Max Thickness | Max Camber | Similarity)
+          with interactive numeric header sorting and a live count
+* Right : grouped selected-airfoil preview (locked aspect ratio) with exact
+          thickness / camber readout, instant name/note search, advanced
+          parameter filter, similarity matcher and the rib/template button
+* Menu  : Management, Import, Export, Process, Polars, Ribs-templates, Help
 """
 
 from __future__ import annotations
@@ -37,6 +38,7 @@ os.environ.setdefault("PYQTGRAPH_QT_LIB", "PySide6")
 import numpy as np  # noqa: E402
 from PySide6.QtCore import (  # noqa: E402
     QAbstractTableModel,
+    QEvent,
     QModelIndex,
     QTimer,
     Qt,
@@ -46,11 +48,11 @@ from PySide6.QtGui import QAction, QFont, QIcon, QKeySequence, QPixmap  # noqa: 
 from PySide6.QtWidgets import (  # noqa: E402
     QAbstractItemView,
     QApplication,
-    QComboBox,
     QDialog,
     QDialogButtonBox,
     QFileDialog,
     QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QInputDialog,
@@ -58,6 +60,7 @@ from PySide6.QtWidgets import (  # noqa: E402
     QLineEdit,
     QMainWindow,
     QMessageBox,
+    QProgressDialog,
     QPushButton,
     QSizePolicy,
     QSplitter,
@@ -83,6 +86,7 @@ from src.dialogs import (  # noqa: E402
     ImportDialog,
     ParameterFilter,
     ProcessDialog,
+    QuickEditDialog,
 )
 from src.dialogs_extra import (  # noqa: E402
     BlendDialog,
@@ -106,8 +110,10 @@ from src.geometry import (  # noqa: E402
     normalized_from_selig,
     rank_similar_airfoils,
     signature_from_selig,
+    similarity_percentage,
 )
 from src.plot_widget import AirfoilPlot  # noqa: E402
+from src.polar_batch import BatchPolarWorker  # noqa: E402
 from src.polar_dialog import (  # noqa: E402
     TYPE4_COLORS,
     CpDialog,
@@ -134,25 +140,71 @@ from src.resources import (  # noqa: E402
 from src.rib_designer import RibDesignerDialog  # noqa: E402
 
 APP_TITLE = "Airfoils management — Foilcraft"
+APP_VERSION = "1.1.0"
 SIMILAR_LIMIT = 20
 
-SORT_ALPHABETICAL = "alphabetical"
-SORT_THICKNESS = "thickness"
-SORT_CAMBER = "camber"
+#: Default XFOIL flow conditions for batch polar generation.
+BATCH_POLAR_REYNOLDS = 200_000.0
+BATCH_POLAR_ALPHA_START = -8.0
+BATCH_POLAR_ALPHA_END = 13.0
+BATCH_POLAR_ALPHA_STEP = 0.5
+
+RASTER_EXTENSIONS = {".bmp", ".gif", ".tif", ".tiff", ".png", ".jpg", ".jpeg"}
+IMPORT_FILE_FILTER = (
+    "All supported airfoil files "
+    "(*.dat *.cor *.pro *.koo *.bmp *.gif *.tif *.tiff *.png *.jpg *.jpeg);;"
+    "Selig / Lednicer coordinates (*.dat *.cor);;"
+    "PRO airfoil (*.pro);;"
+    "KOO airfoil (*.koo);;"
+    "Raster images (*.bmp *.gif *.tif *.tiff *.png *.jpg *.jpeg);;"
+    "All files (*)"
+)
+EXPORT_FILE_FILTER = (
+    "Selig airfoil (*.dat);;"
+    "Lednicer / per-surface airfoil (*.cor);;"
+    "PRO airfoil (*.pro);;"
+    "KOO airfoil (*.koo);;"
+    "Text table (*.txt)"
+)
+EXPORT_FILTER_TO_KIND = {
+    "*.dat": "dat",
+    "*.cor": "cor",
+    "*.pro": "pro",
+    "*.koo": "koo",
+    "*.txt": "txt",
+}
+EXPORT_EXT_TO_KIND = {
+    ".dat": "dat",
+    ".cor": "cor",
+    ".pro": "pro",
+    ".koo": "koo",
+    ".txt": "txt",
+}
 
 
 # --------------------------------------------------------------------------- #
 # Table model
 # --------------------------------------------------------------------------- #
 class AirfoilTableModel(QAbstractTableModel):
-    """Lightweight two-column model: Name | Note."""
+    """Multi-column airfoil model: Name | Max Thickness | Max Camber | Similarity.
 
-    HEADERS = ("Name", "Note")
+    Thickness, camber and similarity sort numerically via the overridden
+    :meth:`sort`; the similarity column is only shown while the similarity view
+    is active and its resemblance percentage is supplied by ``similarity``.
+    """
+
+    HEADERS = ("Name", "Max Thickness", "Max Camber", "Similarity")
+    NAME_COLUMN = 0
+    THICKNESS_COLUMN = 1
+    CAMBER_COLUMN = 2
+    SIMILARITY_COLUMN = 3
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._rows: list[db.AirfoilSummary] = []
         self._similarity: dict[int, SimilarityResult] | None = None
+        self._sort_column = self.NAME_COLUMN
+        self._sort_order = Qt.SortOrder.AscendingOrder
 
     def set_rows(
         self,
@@ -162,6 +214,7 @@ class AirfoilTableModel(QAbstractTableModel):
         self.beginResetModel()
         self._rows = list(rows)
         self._similarity = similarity
+        self._apply_sort()
         self.endResetModel()
 
     def rows(self) -> list[db.AirfoilSummary]:
@@ -172,6 +225,59 @@ class AirfoilTableModel(QAbstractTableModel):
             return self._rows[row]
         return None
 
+    def similarity_for(self, airfoil_id: int) -> SimilarityResult | None:
+        if self._similarity is None:
+            return None
+        return self._similarity.get(airfoil_id)
+
+    def _sort_key(self, airfoil: db.AirfoilSummary):
+        col = self._sort_column
+        if col == self.THICKNESS_COLUMN:
+            primary: object = float(airfoil.max_thickness_pct)
+        elif col == self.CAMBER_COLUMN:
+            primary = float(airfoil.max_camber_pct)
+        elif col == self.SIMILARITY_COLUMN:
+            res = self.similarity_for(airfoil.id)
+            primary = similarity_percentage(res) if res is not None else -1.0
+        else:
+            primary = airfoil.name.lower()
+        return (primary, airfoil.name.lower(), airfoil.id)
+
+    def _apply_sort(self) -> None:
+        reverse = self._sort_order == Qt.SortOrder.DescendingOrder
+        self._rows.sort(key=self._sort_key, reverse=reverse)
+
+    def sort(  # noqa: N802
+        self,
+        column: int,
+        order: Qt.SortOrder = Qt.SortOrder.AscendingOrder,
+    ) -> None:
+        if not (0 <= int(column) < len(self.HEADERS)):
+            return
+        self._sort_column = int(column)
+        self._sort_order = order
+        # Keep persistent indexes (and therefore the selection/current row)
+        # attached to the same airfoils while the rows are reordered.
+        self.layoutAboutToBeChanged.emit()
+        persistent = self.persistentIndexList()
+        old_ids = [
+            self._rows[idx.row()].id
+            if idx.isValid() and 0 <= idx.row() < len(self._rows)
+            else None
+            for idx in persistent
+        ]
+        old_columns = [idx.column() for idx in persistent]
+        self._apply_sort()
+        row_for_id = {a.id: i for i, a in enumerate(self._rows)}
+        new_persistent = [
+            self.index(row_for_id[aid], col)
+            if aid is not None and aid in row_for_id
+            else QModelIndex()
+            for aid, col in zip(old_ids, old_columns)
+        ]
+        self.changePersistentIndexList(persistent, new_persistent)
+        self.layoutChanged.emit()
+
     # Qt model API -----------------------------------------------------------
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:  # noqa: N802
         return 0 if parent.isValid() else len(self._rows)
@@ -180,17 +286,26 @@ class AirfoilTableModel(QAbstractTableModel):
         return 0 if parent.isValid() else len(self.HEADERS)
 
     def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):  # noqa: N802
-        if (
-            role == Qt.ItemDataRole.DisplayRole
-            and orientation == Qt.Orientation.Horizontal
-            and 0 <= section < len(self.HEADERS)
-        ):
+        if orientation != Qt.Orientation.Horizontal:
+            return None
+        if not (0 <= section < len(self.HEADERS)):
+            return None
+        if role == Qt.ItemDataRole.DisplayRole:
             return self.HEADERS[section]
-        if (
-            role == Qt.ItemDataRole.TextAlignmentRole
-            and orientation == Qt.Orientation.Horizontal
-        ):
-            return int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        if role == Qt.ItemDataRole.ToolTipRole:
+            return {
+                self.NAME_COLUMN: "Airfoil name (click to sort A–Z / Z–A)",
+                self.THICKNESS_COLUMN: "Maximum thickness, % of chord (numeric sort)",
+                self.CAMBER_COLUMN: "Maximum camber, % of chord (numeric sort)",
+                self.SIMILARITY_COLUMN: "Resemblance to the reference airfoil, % (closest first)",
+            }.get(section)
+        if role == Qt.ItemDataRole.TextAlignmentRole:
+            align = (
+                Qt.AlignmentFlag.AlignLeft
+                if section == self.NAME_COLUMN
+                else Qt.AlignmentFlag.AlignRight
+            )
+            return int(align | Qt.AlignmentFlag.AlignVCenter)
         return None
 
     def data(self, index: QModelIndex, role=Qt.ItemDataRole.DisplayRole):  # noqa: N802
@@ -203,10 +318,28 @@ class AirfoilTableModel(QAbstractTableModel):
         col = index.column()
 
         if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole):
-            if col == 0:
+            if col == self.NAME_COLUMN:
                 return airfoil.name
-            if col == 1:
-                return airfoil.note or ""
+            if col == self.THICKNESS_COLUMN:
+                return f"{airfoil.max_thickness_pct:.1f}%"
+            if col == self.CAMBER_COLUMN:
+                return f"{airfoil.max_camber_pct:.1f}%"
+            if col == self.SIMILARITY_COLUMN:
+                res = self.similarity_for(airfoil.id)
+                return f"{similarity_percentage(res):.1f}%" if res is not None else ""
+            return None
+
+        if role == Qt.ItemDataRole.UserRole:
+            # Raw numeric/string sort keys for delegate/proxy consumers.
+            if col == self.THICKNESS_COLUMN:
+                return float(airfoil.max_thickness_pct)
+            if col == self.CAMBER_COLUMN:
+                return float(airfoil.max_camber_pct)
+            if col == self.SIMILARITY_COLUMN:
+                res = self.similarity_for(airfoil.id)
+                return similarity_percentage(res) if res is not None else -1.0
+            if col == self.NAME_COLUMN:
+                return airfoil.name.lower()
             return None
 
         if role == Qt.ItemDataRole.ToolTipRole:
@@ -222,17 +355,23 @@ class AirfoilTableModel(QAbstractTableModel):
                 f"{airfoil.max_camber_x_pct:.1f}% of the chord"
             )
             lines.append("Custom / user airfoil" if airfoil.is_custom else "Legacy base library")
-            if self._similarity and airfoil.id in self._similarity:
-                res = self._similarity[airfoil.id]
+            res = self.similarity_for(airfoil.id)
+            if res is not None:
                 lines.append(
-                    f"Similarity score {res.score:.4f} (surface RMSE {res.rmse:.4f}, "
+                    f"Resemblance {similarity_percentage(res):.1f}% "
+                    f"(score {res.score:.4f}, surface RMSE {res.rmse:.4f}, "
                     f"Δ thickness {res.thickness_diff_pct:.2f} pts, "
                     f"Δ camber {res.camber_diff_pct:.2f} pts)"
                 )
             return "\n".join(lines)
 
         if role == Qt.ItemDataRole.TextAlignmentRole:
-            return int(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+            align = (
+                Qt.AlignmentFlag.AlignLeft
+                if col == self.NAME_COLUMN
+                else Qt.AlignmentFlag.AlignRight
+            )
+            return int(align | Qt.AlignmentFlag.AlignVCenter)
         return None
 
 
@@ -261,13 +400,14 @@ class MainWindow(QMainWindow):
         self._current: db.AirfoilSummary | None = None
         self._current_coords: np.ndarray | None = None
 
-        self._sort_mode = SORT_ALPHABETICAL
         self._param_filter: ParameterFilter | None = None
         self._similar: SimilarityState | None = None
         self._search_text = ""
 
         self._coord_cache: dict[int, np.ndarray] | None = None
         self._sig_cache: dict[int, AirfoilSignature] = {}
+        self._batch_worker: BatchPolarWorker | None = None
+        self._batch_progress: QProgressDialog | None = None
 
         self.setWindowTitle(APP_TITLE)
         _app_icon = resource_path("assets", "branding", "foilcraft.ico")
@@ -306,8 +446,14 @@ class MainWindow(QMainWindow):
             m, "Clone selected airfoil", self._duplicate_selected
         )
         self.act_delete = self._add_action(
-            m, "Delete selected airfoil", self._delete_selected
+            m,
+            "Delete selected airfoil(s)",
+            self._delete_selected,
+            QKeySequence.StandardKey.Delete,
         )
+        # Explicitly show "Del" next to the menu item and keep the standard key.
+        self.act_delete.setShortcut(QKeySequence.StandardKey.Delete)
+        self.act_delete.setToolTip("Delete all selected airfoils (Del)")
         self.act_preview = self._add_action(
             m, "Preview selected airfoil", self._preview_selected
         )
@@ -316,8 +462,9 @@ class MainWindow(QMainWindow):
         )
         m.addSeparator()
         self.act_rename = self._add_action(
-            m, "Rename airfoil…", self._rename_selected, "F2"
+            m, "Quick edit airfoil (name and note)…", self._quick_edit_selected, "F2"
         )
+        self.act_rename.setShortcut(QKeySequence(Qt.Key.Key_F2))
         self.act_note = self._add_action(m, "Edit note…", self._edit_note_selected)
         m.addSeparator()
         self.act_exit = self._add_action(
@@ -326,25 +473,12 @@ class MainWindow(QMainWindow):
 
         # ----------------------------------------------------------- Import --
         m = bar.addMenu("&Import")
-        self.act_import_pro = self._add_action(
-            m, "Import airfoil from a .PRO file", lambda: self._import_file(extension=".pro")
+        self.act_import = self._add_action(
+            m, "Import Airfoil(s)...", self._import_files, "Ctrl+I"
         )
-        self.act_import_dat = self._add_action(
-            m,
-            "Import airfoil from a .DAT file",
-            lambda: self._import_file(extension=".dat"),
-            "Ctrl+I",
-        )
-        self.act_import_cor = self._add_action(
-            m, "Import airfoil from a .COR file", lambda: self._import_file(extension=".cor")
-        )
-        self.act_import_koo = self._add_action(
-            m, "Import airfoil from a .KOO", lambda: self._import_file(extension=".koo")
-        )
-        self.act_import_raster = self._add_action(
-            m,
-            "Import airfoil from a raster file (.BMP/.GIF/.TIF etc)",
-            lambda: self._import_raster(),
+        self.act_import.setToolTip(
+            "Import one or more airfoils (Selig/Lednicer .dat/.cor, .pro, .koo) "
+            "or raster silhouette images"
         )
         m.addSeparator()
         self.act_apply_adjust = self._add_action(
@@ -357,23 +491,11 @@ class MainWindow(QMainWindow):
 
         # ----------------------------------------------------------- Export --
         m = bar.addMenu("&Export")
-        self.act_export_pro = self._add_action(
-            m, "Export selected airfoil to a .PRO file", lambda: self._export_with("pro")
+        self.act_export = self._add_action(
+            m, "Export Airfoil...", self._export_selected, "Ctrl+E"
         )
-        self.act_export_dat = self._add_action(
-            m,
-            "Export selected airfoil to a .DAT file",
-            lambda: self._export_with("dat"),
-            "Ctrl+E",
-        )
-        self.act_export_cor = self._add_action(
-            m, "Export selected airfoil to a .COR file", lambda: self._export_with("cor")
-        )
-        self.act_export_koo = self._add_action(
-            m, "Export selected airfoil to a .KOO file", lambda: self._export_with("koo")
-        )
-        self.act_export_txt = self._add_action(
-            m, "Export selected airfoil to a .TXT file", lambda: self._export_with("txt")
+        self.act_export.setToolTip(
+            "Export the selected airfoil; choose the format in the file-type dropdown"
         )
         m.addSeparator()
         self.act_export_dxf = self._add_action(
@@ -401,7 +523,7 @@ class MainWindow(QMainWindow):
         )
         m.addSeparator()
         self.act_process = self._add_action(
-            m, "Process selected airfoil", self._modify_selected
+            m, "Modify shape selected airfoil", self._modify_selected
         )
         self.act_blend_linear = self._add_action(
             m,
@@ -475,6 +597,16 @@ class MainWindow(QMainWindow):
         self.act_xfoil_settings = self._add_action(
             m, "XFoil settings", self._open_xfoil_settings
         )
+        m.addSeparator()
+        self.act_generate_missing_polars = self._add_action(
+            m,
+            "Generate Missing Polars...",
+            self._generate_missing_polars,
+        )
+        self.act_generate_missing_polars.setToolTip(
+            "Find every airfoil with zero saved polars and compute one XFoil polar for "
+            "each in the background"
+        )
         self._polar_actions = [
             self.act_polar_direct,
             self.act_polar_re,
@@ -483,6 +615,7 @@ class MainWindow(QMainWindow):
             self.act_polar_advanced,
             self.act_polar_cp,
             self.act_xfoil_settings,
+            self.act_generate_missing_polars,
         ]
 
         # ----------------------------------------------- Ribs-templates (3C) --
@@ -507,11 +640,7 @@ class MainWindow(QMainWindow):
             self.act_compare,
             self.act_rename,
             self.act_note,
-            self.act_export_pro,
-            self.act_export_dat,
-            self.act_export_cor,
-            self.act_export_koo,
-            self.act_export_txt,
+            self.act_export,
             self.act_export_dxf,
             self.act_adjust_coords,
             self.act_repanel,
@@ -564,35 +693,44 @@ class MainWindow(QMainWindow):
         self.table = QTableView(left)
         self.table.setModel(self._table_model)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
         self.table.setWordWrap(False)
         self.table.setShowGrid(False)
-        self.table.setSortingEnabled(False)
+        self.table.setSortingEnabled(True)
+        self.table.setColumnHidden(AirfoilTableModel.SIMILARITY_COLUMN, True)
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(24)
+        self.table.installEventFilter(self)
         header = self.table.horizontalHeader()
         header.setHighlightSections(False)
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
-        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        self.table.setColumnWidth(0, 250)
+        header.setSortIndicatorShown(True)
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(AirfoilTableModel.NAME_COLUMN, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(
+            AirfoilTableModel.THICKNESS_COLUMN, QHeaderView.ResizeMode.Interactive
+        )
+        header.setSectionResizeMode(
+            AirfoilTableModel.CAMBER_COLUMN, QHeaderView.ResizeMode.Interactive
+        )
+        header.setSectionResizeMode(
+            AirfoilTableModel.SIMILARITY_COLUMN, QHeaderView.ResizeMode.Interactive
+        )
+        self.table.setColumnWidth(AirfoilTableModel.THICKNESS_COLUMN, 100)
+        self.table.setColumnWidth(AirfoilTableModel.CAMBER_COLUMN, 95)
+        self.table.setColumnWidth(AirfoilTableModel.SIMILARITY_COLUMN, 88)
+        self.table.sortByColumn(AirfoilTableModel.NAME_COLUMN, Qt.SortOrder.AscendingOrder)
         self.table.setStyleSheet(
             "QTableView { font-size: 10pt; selection-background-color: #1d4ed8; "
             "selection-color: white; }"
         )
         self.table.selectionModel().currentRowChanged.connect(self._on_current_row_changed)
+        self.table.selectionModel().selectionChanged.connect(self._on_selection_changed)
         left_layout.addWidget(self.table, 1)
 
         bottom = QHBoxLayout()
         bottom.setSpacing(8)
-        self.sort_combo = QComboBox(left)
-        self.sort_combo.addItem("Alphabetical sorting", SORT_ALPHABETICAL)
-        self.sort_combo.addItem("Max thickness", SORT_THICKNESS)
-        self.sort_combo.addItem("Max camber", SORT_CAMBER)
-        self.sort_combo.setToolTip("Sort order of the airfoil list")
-        self.sort_combo.currentIndexChanged.connect(self._on_sort_changed)
-        bottom.addWidget(self.sort_combo)
         bottom.addStretch(1)
         self.count_label = QLabel("0 airfoils in list", left)
         count_font = QFont(self.count_label.font())
@@ -608,28 +746,56 @@ class MainWindow(QMainWindow):
         right_layout.setContentsMargins(8, 10, 12, 10)
         right_layout.setSpacing(8)
 
+        # Dedicated grouped container for the selected-airfoil header, live preview
+        # and max-thickness / max-camber readouts.  Keeping them in one compact
+        # QFrame with a fixed vertical size policy stops a maximized window from
+        # stretching these four elements apart; leftover vertical space goes to
+        # the stretch at the bottom of the right pane instead.
+        self.airfoil_card = QFrame(right)
+        self.airfoil_card.setObjectName("airfoilPreviewCard")
+        self.airfoil_card.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
+        self.airfoil_card.setStyleSheet(
+            "QFrame#airfoilPreviewCard { border: none; background: transparent; }"
+        )
+        preview_card_layout = QVBoxLayout(self.airfoil_card)
+        preview_card_layout.setContentsMargins(0, 0, 0, 0)
+        preview_card_layout.setSpacing(6)
+
         top_row = QHBoxLayout()
-        selected_prefix = QLabel("Selected airfoil:", right)
+        top_row.setContentsMargins(0, 0, 0, 0)
+        top_row.setSpacing(8)
+        selected_prefix = QLabel("Selected airfoil:", self.airfoil_card)
         top_row.addWidget(selected_prefix)
-        self.name_label = QLabel("—", right)
+        self.name_label = QLabel("—", self.airfoil_card)
         name_font = QFont(self.name_label.font())
         name_font.setPointSize(name_font.pointSize() + 3)
         name_font.setBold(True)
         self.name_label.setFont(name_font)
         self.name_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.name_label.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
         top_row.addWidget(self.name_label, 1)
-        right_layout.addLayout(top_row)
+        preview_card_layout.addLayout(top_row)
 
-        self.preview = AirfoilPlot(right, min_height=250)
-        self.preview.setMaximumHeight(370)
-        self.preview.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        right_layout.addWidget(self.preview, 1)
+        self.preview = AirfoilPlot(self.airfoil_card, min_height=250)
+        self.preview.setMinimumHeight(250)
+        self.preview.setMaximumHeight(320)
+        self.preview.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
+        preview_card_layout.addWidget(self.preview, 0)
 
         # Airfoil parameters are always directly visible when an airfoil is selected.
         # The card uses its own light background + dark text so the readout stays
         # readable in both Windows light and dark themes (and matches the white plot).
-        self.param_card = QFrame(right)
+        self.param_card = QFrame(self.airfoil_card)
         self.param_card.setObjectName("parameterCard")
+        self.param_card.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
+        )
         self.param_card.setStyleSheet(
             "QFrame#parameterCard {"
             " background-color: #f8fafc; border: 1px solid #cbd5e1; border-radius: 6px; }"
@@ -648,7 +814,8 @@ class MainWindow(QMainWindow):
         self.camber_label.setTextFormat(Qt.TextFormat.RichText)
         self.camber_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
         card_layout.addWidget(self.camber_label)
-        right_layout.addWidget(self.param_card)
+        preview_card_layout.addWidget(self.param_card, 0)
+        right_layout.addWidget(self.airfoil_card, 0)
 
         # Instant search below the preview.
         search_row = QHBoxLayout()
@@ -720,6 +887,9 @@ class MainWindow(QMainWindow):
         self.exit_button.clicked.connect(self.close)
         exit_row.addWidget(self.exit_button)
         right_layout.addLayout(exit_row)
+        # Absorb any extra vertical space at the bottom so the preview group,
+        # search field and action buttons never spread apart when maximized.
+        right_layout.addStretch(1)
 
         splitter.addWidget(left)
         splitter.addWidget(right)
@@ -746,16 +916,17 @@ class MainWindow(QMainWindow):
         self.name_label.setText("Airfoil database not found")
         msg = (
             f"Could not open:\n{self.db_path}\n\n"
-            "Build it first with:\n    python scripts/ingest_airfoils.py"
+            "Restore data/airfoils.db from the repository or choose another database."
         )
         if detail:
             msg += f"\n\nDetails: {detail}"
         self.thickness_label.setText(msg)
         self.thickness_label.setWordWrap(True)
         self.camber_label.setText("")
-        self.statusBar().showMessage("Database missing — run scripts/ingest_airfoils.py")
+        self.statusBar().showMessage("Database missing")
         self.btn_rib.setEnabled(False)
         self.btn_similar.setEnabled(False)
+        self.act_generate_missing_polars.setEnabled(False)
 
     def _reload_all(self, preserve_id: int | None = None) -> None:
         """Re-read the airfoil table from SQLite and refresh the visible list."""
@@ -764,8 +935,13 @@ class MainWindow(QMainWindow):
         self._by_id = {a.id: a for a in self._all_airfoils}
         self._invalidate_signature_cache()
 
+        was_similar = self._similar is not None
         if self._similar is not None and self._similar.target_id not in self._by_id:
             self._similar = None
+        if was_similar and self._similar is None:
+            self.table.sortByColumn(
+                AirfoilTableModel.NAME_COLUMN, Qt.SortOrder.AscendingOrder
+            )
         if self._current is not None and self._current.id not in self._by_id:
             self._current = None
             self._current_coords = None
@@ -783,13 +959,6 @@ class MainWindow(QMainWindow):
         return {a.name.lower() for a in self._all_airfoils}
 
     # ------------------------------------------------------- list refreshing --
-    def _sort_rows(self, rows: list[db.AirfoilSummary]) -> list[db.AirfoilSummary]:
-        if self._sort_mode == SORT_THICKNESS:
-            return sorted(rows, key=lambda a: (-a.max_thickness_pct, a.name.lower(), a.id))
-        if self._sort_mode == SORT_CAMBER:
-            return sorted(rows, key=lambda a: (-a.max_camber_pct, a.name.lower(), a.id))
-        return sorted(rows, key=lambda a: (a.name.lower(), a.id))
-
     def _refresh_view(self, preferred_id: int | None = None) -> None:
         rows = list(self._all_airfoils)
 
@@ -797,15 +966,13 @@ class MainWindow(QMainWindow):
         if self._param_filter is not None and self._param_filter.is_active:
             rows = [a for a in rows if self._param_filter.matches(a)]
 
-        # 2. Similarity ranking (list shows the closest matches, closest first).
+        # 2. Similarity view (only ranked matches; the model sorts by the active
+        #    header column, defaulting to similarity % descending = closest first).
         sim_scores: dict[int, SimilarityResult] | None = None
         if self._similar is not None:
-            rank = {aid: i for i, aid in enumerate(self._similar.ranked)}
+            rank = set(self._similar.ranked)
             rows = [a for a in rows if a.id in rank]
-            rows.sort(key=lambda a: (rank[a.id], a.name.lower()))
             sim_scores = self._similar.results
-        else:
-            rows = self._sort_rows(rows)
 
         # 3. Instant name / note search.
         tokens = self._search_text.lower().split()
@@ -821,6 +988,7 @@ class MainWindow(QMainWindow):
             preferred = self._current.id
 
         self._table_model.set_rows(rows, similarity=sim_scores)
+        display_rows = self._table_model.rows()
 
         total = len(self._all_airfoils)
         if len(rows) == total:
@@ -829,13 +997,13 @@ class MainWindow(QMainWindow):
             self.count_label.setText(f"{len(rows)} of {total} airfoils in list")
         self._update_filter_banner()
 
-        if not rows:
+        if not display_rows:
             self._clear_selection_and_preview()
             return
 
         target_row = 0
         if preferred is not None:
-            for row_index, airfoil in enumerate(rows):
+            for row_index, airfoil in enumerate(display_rows):
                 if airfoil.id == preferred:
                     target_row = row_index
                     break
@@ -846,7 +1014,9 @@ class MainWindow(QMainWindow):
         if not index.isValid():
             return
         airfoil = self._table_model.airfoil_at(row)
+        self.table.clearSelection()
         self.table.setCurrentIndex(index)
+        self.table.selectRow(row)
         self.table.scrollTo(index, QAbstractItemView.ScrollHint.PositionAtCenter)
         # Ensure the preview updates even if setCurrentIndex did not emit (e.g.
         # when it was already the current index before a model reset).
@@ -854,6 +1024,7 @@ class MainWindow(QMainWindow):
             self._current is None or self._current.id != airfoil.id or self._current_coords is None
         ):
             self._show_airfoil(airfoil)
+        self._update_actions()
 
     def _clear_selection_and_preview(self) -> None:
         self._current = None
@@ -871,7 +1042,7 @@ class MainWindow(QMainWindow):
         if self._similar is not None:
             parts.append(
                 f"Similar to “{self._similar.target_name}” — {len(self._similar.ranked)} "
-                "closest airfoils (lower score = closer)"
+                "closest airfoils (resemblance % shown next to each airfoil)"
             )
         query = self._search_text.strip()
         if query:
@@ -884,12 +1055,9 @@ class MainWindow(QMainWindow):
         self.filter_info_label.setText("   |   ".join(parts))
         self.filter_info_label.setVisible(active)
         self.clear_filter_button.setVisible(active)
-        # Sorting by similarity ignores the dropdown; disable it in that mode.
-        self.sort_combo.setEnabled(self._similar is None)
-        self.sort_combo.setToolTip(
-            "Similarity order is active — clear the filter to use sorting"
-            if self._similar is not None
-            else "Sort order of the airfoil list"
+        # The similarity column is dynamic: only visible in similarity view.
+        self.table.setColumnHidden(
+            AirfoilTableModel.SIMILARITY_COLUMN, self._similar is None
         )
         self.btn_params.setText(
             "Filter by parameters (advanced)…"
@@ -905,16 +1073,68 @@ class MainWindow(QMainWindow):
             return
         self._show_airfoil(airfoil)
 
-    def _on_sort_changed(self, index: int) -> None:
-        mode = self.sort_combo.itemData(index)
-        if not mode:
-            return
-        self._sort_mode = str(mode)
-        self._refresh_view(preferred_id=self._current.id if self._current else None)
+    def _on_selection_changed(self, *_args) -> None:
+        self._update_actions()
 
     def _on_search_changed(self, text: str) -> None:
         self._search_text = text
         self._refresh_view(preferred_id=self._current.id if self._current else None)
+
+    # -------------------------------------------------------------- selection --
+    def _selected_airfoils(self) -> list[db.AirfoilSummary]:
+        """Return the airfoils for all currently selected rows (in list order)."""
+        selection = self.table.selectionModel()
+        if selection is None:
+            return []
+        result: list[db.AirfoilSummary] = []
+        seen: set[int] = set()
+        for index in selection.selectedRows(0):
+            airfoil = self._table_model.airfoil_at(index.row())
+            if airfoil is not None and airfoil.id not in seen:
+                seen.add(airfoil.id)
+                result.append(airfoil)
+        return result
+
+    def _require_single_selection(self, action: str = "this action") -> db.AirfoilSummary | None:
+        """Return the single selected airfoil, warning when multiple rows are selected."""
+        selected = self._selected_airfoils()
+        if len(selected) > 1:
+            label = action if action.startswith(("this", "the ")) else f"“{action}”"
+            QMessageBox.warning(
+                self,
+                "Multiple airfoils selected",
+                f"Only one airfoil can be selected for {label}.\n\n"
+                f"{len(selected)} airfoils are currently selected — please select just one.",
+            )
+            return None
+        if len(selected) == 1:
+            return selected[0]
+        return self._current
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802 (Qt naming)
+        if obj is self.table and event.type() == QEvent.Type.KeyPress:
+            key = event.key()
+            no_mods = event.modifiers() == Qt.KeyboardModifier.NoModifier
+            if key == Qt.Key.Key_Delete and no_mods:
+                self._delete_selected()
+                return True
+            if key == Qt.Key.Key_F2 and no_mods:
+                self._quick_edit_selected()
+                return True
+        return super().eventFilter(obj, event)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        key = event.key()
+        no_mods = event.modifiers() == Qt.KeyboardModifier.NoModifier
+        if key == Qt.Key.Key_Delete and no_mods:
+            self._delete_selected()
+            event.accept()
+            return
+        if key == Qt.Key.Key_F2 and no_mods:
+            self._quick_edit_selected()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def _show_airfoil(self, summary: db.AirfoilSummary) -> None:
         if self._conn is None:
@@ -948,7 +1168,8 @@ class MainWindow(QMainWindow):
         if self._similar is not None and summary.id in self._similar.results:
             res = self._similar.results[summary.id]
             self.statusBar().showMessage(
-                f"Similar to “{self._similar.target_name}” — score {res.score:.4f}  |  "
+                f"Similar to “{self._similar.target_name}” — "
+                f"resemblance {similarity_percentage(res):.1f}%  |  score {res.score:.4f}  |  "
                 f"surface RMSE {res.rmse:.4f}  |  Δ thickness {res.thickness_diff_pct:.2f} pts  |  "
                 f"Δ camber {res.camber_diff_pct:.2f} pts"
             )
@@ -960,12 +1181,18 @@ class MainWindow(QMainWindow):
         self._update_actions()
 
     def _update_actions(self) -> None:
-        has_current = self._current is not None
+        has_selection = bool(self._selected_airfoils()) or self._current is not None
+        has_db = self._conn is not None
         for act in self._selection_actions:
-            act.setEnabled(has_current)
-        self.btn_similar.setEnabled(has_current)
-        self.btn_rib.setEnabled(has_current)
-        if self._conn is None:
+            act.setEnabled(has_selection and has_db)
+        self.btn_similar.setEnabled(has_selection and has_db)
+        self.btn_rib.setEnabled(has_selection and has_db)
+        self.act_import.setEnabled(has_db)
+        self.act_generate_missing_polars.setEnabled(has_db)
+        self.act_repanel.setEnabled(has_selection and has_db)
+        self.act_te_gap.setEnabled(has_selection and has_db)
+        self.act_smooth_panel.setEnabled(has_selection and has_db)
+        if not has_db:
             for act in self._selection_actions:
                 act.setEnabled(False)
 
@@ -979,12 +1206,18 @@ class MainWindow(QMainWindow):
 
     def _reset_view_filters(self) -> None:
         """Silently clear similarity, parameter and search filters (no refresh)."""
+        was_similar = self._similar is not None
         self._param_filter = None
         self._similar = None
         self._search_text = ""
         self.search_edit.blockSignals(True)
         self.search_edit.clear()
         self.search_edit.blockSignals(False)
+        if was_similar:
+            # Leaving similarity view: hide its column and restore name order.
+            self.table.sortByColumn(
+                AirfoilTableModel.NAME_COLUMN, Qt.SortOrder.AscendingOrder
+            )
 
     def _clear_filters(self) -> None:
         self._reset_view_filters()
@@ -1015,9 +1248,11 @@ class MainWindow(QMainWindow):
         return signature
 
     def _show_similar(self) -> None:
-        if self._current is None or self._conn is None:
+        if self._conn is None:
             return
-        target = self._current
+        target = self._require_single_selection("the similarity matcher")
+        if target is None:
+            return
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             self._ensure_signatures()
@@ -1047,37 +1282,55 @@ class MainWindow(QMainWindow):
             ranked=[aid for aid, _ in ranked],
             results=dict(ranked),
         )
+        # Show resemblance % and sort closest-first by default.
+        self.table.sortByColumn(
+            AirfoilTableModel.SIMILARITY_COLUMN, Qt.SortOrder.DescendingOrder
+        )
         self._refresh_view(preferred_id=None)
 
     # ------------------------------------------------------------- management --
-    def _rename_selected(self) -> None:
-        if self._current is None or self._conn is None:
+    def _quick_edit_selected(self) -> None:
+        """F2 quick edit: change both the airfoil name and its note."""
+        if self._conn is None:
             return
-        current = self._current
-        new_name, ok = QInputDialog.getText(
-            self, "Rename airfoil", "New name:", QLineEdit.EchoMode.Normal, current.name
-        )
-        if not ok:
+        current = self._require_single_selection("quick edit")
+        if current is None:
             return
-        new_name = " ".join(new_name.split())
-        if not new_name or new_name == current.name:
+        dialog = QuickEditDialog(self, current.name, current.note, self._names_lower())
+        if dialog.exec() != QDialog.DialogCode.Accepted:
             return
+        new_name, new_note = dialog.values()
         try:
-            db.update_airfoil(self._conn, current.id, name=new_name)
+            db.update_airfoil(
+                self._conn,
+                current.id,
+                name=new_name,
+                note=new_note,
+                note_is_set=True,
+            )
         except sqlite3.IntegrityError:
             QMessageBox.warning(
                 self,
-                "Rename airfoil",
+                "Quick edit airfoil",
                 f"An airfoil named {new_name!r} already exists. Choose another name.",
             )
             return
+        except ValueError as exc:
+            QMessageBox.warning(self, "Quick edit airfoil", str(exc))
+            return
         self._reload_all(preserve_id=current.id)
-        self.statusBar().showMessage(f"Renamed to “{new_name}”")
+        self.statusBar().showMessage(f"Updated airfoil “{new_name}”")
+
+    def _rename_selected(self) -> None:
+        """Backwards-compatible alias for the F2 quick edit dialog."""
+        self._quick_edit_selected()
 
     def _edit_note_selected(self) -> None:
-        if self._current is None or self._conn is None:
+        if self._conn is None:
             return
-        current = self._current
+        current = self._require_single_selection("note editing")
+        if current is None:
+            return
         text, ok = QInputDialog.getMultiLineText(
             self, "Edit note", f"Note for {current.name}:", current.note or ""
         )
@@ -1088,9 +1341,11 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Updated note for “{current.name}”")
 
     def _duplicate_selected(self) -> None:
-        if self._current is None or self._conn is None:
+        if self._conn is None:
             return
-        current = self._current
+        current = self._require_single_selection("cloning")
+        if current is None:
+            return
         try:
             new_id = db.duplicate_airfoil(self._conn, current.id)
         except Exception as exc:  # noqa: BLE001
@@ -1104,28 +1359,48 @@ class MainWindow(QMainWindow):
         )
 
     def _delete_selected(self) -> None:
-        if self._current is None or self._conn is None:
+        if self._conn is None:
             return
-        current = self._current
+        selected = self._selected_airfoils()
+        if not selected and self._current is not None:
+            selected = [self._current]
+        if not selected:
+            return
+        if len(selected) == 1:
+            prompt = f"Delete “{selected[0].name}” from the SQLite database?"
+        else:
+            preview_names = ", ".join(a.name for a in selected[:6])
+            if len(selected) > 6:
+                preview_names += f", … (+{len(selected) - 6} more)"
+            prompt = (
+                f"Delete {len(selected)} selected airfoils from the SQLite database?\n\n"
+                f"{preview_names}"
+            )
         answer = QMessageBox.question(
             self,
-            "Delete selected airfoil",
-            f"Delete “{current.name}” from the SQLite database?\n\n"
-            "The legacy source database is not modified; this only affects data/airfoils.db "
-            "and cannot be undone (rebuild it with scripts/ingest_airfoils.py if needed).",
+            "Delete selected airfoil(s)",
+            prompt
+            + "\n\nAll associated polar records are deleted as well. "
+            "This only affects the local data/airfoils.db copy and cannot be undone.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
+        ids = [a.id for a in selected]
         try:
-            db.delete_airfoil(self._conn, current.id)
+            removed = db.delete_airfoils(self._conn, ids)
         except Exception as exc:  # noqa: BLE001
-            QMessageBox.warning(self, "Delete selected airfoil", str(exc))
+            QMessageBox.warning(self, "Delete selected airfoil(s)", str(exc))
             return
         self._current = None
+        self._current_coords = None
         self._reload_all(preserve_id=None)
-        self.statusBar().showMessage(f"Deleted “{current.name}”")
+        if len(selected) == 1:
+            status = f"Deleted “{selected[0].name}”"
+        else:
+            status = f"Deleted {removed or len(selected)} airfoils"
+        self.statusBar().showMessage(status)
         self._update_actions()
 
     # --------------------------------------------- management: generators --
@@ -1169,9 +1444,11 @@ class MainWindow(QMainWindow):
 
     def _selected_geom(self):
         """Return ``(summary, NormalizedAirfoil)`` for the selected airfoil or (None, None)."""
-        if self._current is None or self._conn is None:
+        if self._conn is None:
             return None, None
-        summary = self._current
+        summary = self._require_single_selection("this action")
+        if summary is None:
+            return None, None
         try:
             coords = db.load_coordinates(self._conn, summary.id)
             geom = normalized_from_selig(coords)
@@ -1235,9 +1512,11 @@ class MainWindow(QMainWindow):
 
     # --------------------------------------------- management: process tools --
     def _adjust_coordinates_selected(self) -> int | None:
-        if self._current is None or self._conn is None:
+        if self._conn is None:
             return None
-        current = self._current
+        current = self._require_single_selection("coordinate adjustment")
+        if current is None:
+            return None
         try:
             coords = db.load_coordinates(self._conn, current.id)
             adjusted = adjust_coordinates(coords)
@@ -1276,7 +1555,10 @@ class MainWindow(QMainWindow):
         return self._run_save_dialog(RoughnessDialog(self, summary, geom, self._names_lower()))
 
     def _blend_tool(self, mode: str) -> int | None:
-        if self._conn is None or self._current is None:
+        if self._conn is None:
+            return None
+        current = self._require_single_selection("airfoil blending")
+        if current is None:
             return None
         conn = self._conn
 
@@ -1284,11 +1566,53 @@ class MainWindow(QMainWindow):
             return normalized_from_selig(db.load_coordinates(conn, airfoil_id))
 
         dialog = BlendDialog(
-            self, mode, self._all_airfoils, _load, self._current.id, self._names_lower()
+            self, mode, self._all_airfoils, _load, current.id, self._names_lower()
         )
         return self._run_save_dialog(dialog)
 
     # ----------------------------------------------------------------- import --
+    def _import_files(self) -> None:
+        """Unified multi-file import (airfoil coordinates and raster silhouettes)."""
+        if self._conn is None:
+            return
+        start_dir = samples_dir()
+        start = start_dir if start_dir.exists() else runtime_data_dir()
+        paths, _selected_filter = QFileDialog.getOpenFileNames(
+            self, "Import Airfoil(s)...", str(start), IMPORT_FILE_FILTER
+        )
+        if not paths:
+            return
+        imported: list[int] = []
+        for raw in paths:
+            p = Path(raw)
+            if p.suffix.lower() in RASTER_EXTENSIONS:
+                new_id = self._import_raster(p)
+            else:
+                new_id = self._import_file(p)
+            if new_id is not None:
+                imported.append(int(new_id))
+        if not imported:
+            return
+        if len(imported) == 1:
+            question = "Generate an XFOIL polar for the newly imported airfoil?"
+        else:
+            question = (
+                f"Generate XFOIL polars for the {len(imported)} newly imported airfoils?"
+            )
+        answer = QMessageBox.question(
+            self,
+            "Generate polars",
+            question
+            + "\n\nXFoil runs in the background (cancellable) at Re "
+            f"{BATCH_POLAR_REYNOLDS:,.0f}, alpha "
+            f"{BATCH_POLAR_ALPHA_START:g}…{BATCH_POLAR_ALPHA_END:g} "
+            f"step {BATCH_POLAR_ALPHA_STEP:g}.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self._start_batch_polars(imported)
+
     def _import_file(
         self, path: str | Path | None = None, *, extension: str | None = None
     ) -> int | None:
@@ -1415,11 +1739,37 @@ class MainWindow(QMainWindow):
         cleaned = re.sub(r'[\\/:*?"<>|]+', "_", name).strip(" .")
         return cleaned or "airfoil"
 
+    def _export_selected(self) -> Path | None:
+        """Unified export: one Save dialog whose file-type dropdown lists all formats."""
+        if self._conn is None:
+            return None
+        current = self._require_single_selection("export")
+        if current is None:
+            return None
+        out_dir = exports_dir()
+        default = str(out_dir / f"{self._safe_filename(current.name)}.dat")
+        path, selected_filter = QFileDialog.getSaveFileName(
+            self, "Export Airfoil...", default, EXPORT_FILE_FILTER
+        )
+        if not path:
+            return None
+        suffix = Path(path).suffix.lower()
+        kind = EXPORT_EXT_TO_KIND.get(suffix)
+        if kind is None:
+            kind = "dat"
+            for pattern, filter_kind in EXPORT_FILTER_TO_KIND.items():
+                if pattern in (selected_filter or ""):
+                    kind = filter_kind
+                    break
+        return self._export_with(kind, path)
+
     def _export_with(self, kind: str, path: str | Path | None = None) -> Path | None:
         """Export the selected airfoil in one of the supported formats."""
-        if self._current is None or self._conn is None:
+        if self._conn is None:
             return None
-        current = self._current
+        current = self._require_single_selection("export")
+        if current is None:
+            return None
         coords = db.load_coordinates(self._conn, current.id)
         specs = {
             "pro": ("Export selected airfoil to a .PRO file", ".pro", "Airfoil .PRO (*.pro)",
@@ -1463,12 +1813,148 @@ class MainWindow(QMainWindow):
 
     # ---------------------------------------------------------------- process --
     def _modify_selected(self) -> int | None:
-        """Process selected airfoil: combined thickness/camber/TE/smoothing dialog."""
+        """Modify shape of the selected airfoil (thickness/camber/TE/smoothing)."""
         summary, base_geom = self._selected_geom()
         if summary is None:
             return None
         dialog = ProcessDialog(self, summary, base_geom, existing_names=self._names_lower())
         return self._run_save_dialog(dialog)
+
+    # -------------------------------------------------- batch polar workers --
+    def _generate_missing_polars(self) -> None:
+        """Find airfoils with zero saved polars and compute one for each."""
+        if self._conn is None:
+            return
+        missing = db.list_airfoils_without_polars(self._conn)
+        if not missing:
+            QMessageBox.information(
+                self,
+                "Generate Missing Polars",
+                "Every airfoil in the database already has at least one saved polar.",
+            )
+            return
+        answer = QMessageBox.question(
+            self,
+            "Generate Missing Polars",
+            f"{len(missing)} airfoil(s) have no saved polars.\n\n"
+            "Compute one XFoil polar for each in the background? The job can be "
+            "cancelled from the progress dialog.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._start_batch_polars([a.id for a in missing])
+
+    def _start_batch_polars(self, airfoil_ids: list[int]) -> None:
+        if self._conn is None or not airfoil_ids:
+            return
+        if self._batch_worker is not None and self._batch_worker.isRunning():
+            QMessageBox.information(
+                self,
+                "Generate polars",
+                "A batch polar generation job is already running.",
+            )
+            return
+        exe = xfoil_exe_path()
+        if exe is None or not Path(exe).exists():
+            QMessageBox.warning(
+                self,
+                "Generate polars",
+                "Xfoil.exe was not found; cannot compute polars.\n"
+                "Expected at bin/Xfoil.exe in a source checkout or bundled with the "
+                "installed application.",
+            )
+            return
+        settings = load_xfoil_settings(xfoil_settings_path())
+        total = len(airfoil_ids)
+        progress = QProgressDialog(
+            "Preparing batch polar generation…", "Cancel", 0, total, self
+        )
+        progress.setWindowTitle("Generate polars")
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.setValue(0)
+        worker = BatchPolarWorker(
+            self.db_path,
+            list(airfoil_ids),
+            exe,
+            settings,
+            reynolds=BATCH_POLAR_REYNOLDS,
+            alpha_start=BATCH_POLAR_ALPHA_START,
+            alpha_end=BATCH_POLAR_ALPHA_END,
+            alpha_step=BATCH_POLAR_ALPHA_STEP,
+            parent=self,
+        )
+        worker.progress.connect(self._on_batch_progress)
+        worker.batch_finished.connect(self._on_batch_finished)
+        worker.finished.connect(self._clear_batch_worker)
+        progress.canceled.connect(self._cancel_batch_polars)
+        self._batch_worker = worker
+        self._batch_progress = progress
+        progress.show()
+        worker.start()
+
+    def _on_batch_progress(self, done: int, total: int, name: str) -> None:
+        progress = self._batch_progress
+        if progress is None:
+            return
+        progress.setMaximum(total)
+        progress.setValue(min(max(done, 0), total))
+        if done < total:
+            progress.setLabelText(
+                f"Computing XFoil polar for {name}  ({done + 1} of {total})…"
+            )
+        else:
+            progress.setLabelText(f"Finished {done} of {total} airfoil(s).")
+
+    def _cancel_batch_polars(self) -> None:
+        worker = self._batch_worker
+        if worker is not None and worker.isRunning():
+            worker.requestInterruption()
+        progress = self._batch_progress
+        if progress is not None:
+            progress.setLabelText("Cancelling after the current airfoil…")
+
+    def _on_batch_finished(
+        self, computed: int, failed: int, cancelled: bool, failures: object
+    ) -> None:
+        progress = self._batch_progress
+        self._batch_progress = None
+        if progress is not None:
+            progress.close()
+            progress.deleteLater()
+        self._reload_all(
+            preserve_id=self._current.id if self._current is not None else None
+        )
+        failure_list = list(failures) if isinstance(failures, (list, tuple)) else []
+        if cancelled:
+            summary = f"Batch polar generation cancelled — {computed} polar(s) computed"
+        else:
+            summary = f"Batch polar generation finished — {computed} polar(s) computed"
+        if failed:
+            summary += f", {failed} failed"
+        self.statusBar().showMessage(summary, 8000)
+        if failure_list:
+            shown = "\n".join(str(v) for v in failure_list[:12])
+            if len(failure_list) > 12:
+                shown += f"\n… and {len(failure_list) - 12} more"
+            QMessageBox.warning(
+                self,
+                "Generate polars",
+                f"{summary}.\n\nSome airfoils failed:\n{shown}",
+            )
+        else:
+            QMessageBox.information(self, "Generate polars", summary + ".")
+
+    def _clear_batch_worker(self) -> None:
+        worker = self.sender()
+        if worker is self._batch_worker:
+            self._batch_worker = None
+        if worker is not None:
+            worker.deleteLater()
 
     # ----------------------------------------------------- Polars Suite (3C) --
     def _show_polar_viewer(self, dialog: PolarViewerDialog) -> None:
@@ -1498,10 +1984,13 @@ class MainWindow(QMainWindow):
         if mode in ("advanced", "type4"):
             self._open_type4_polars()
             return
+        current = self._require_single_selection("this polar view")
+        if current is None:
+            return
         dialog = PolarViewerDialog(
             self,
             self._conn,
-            self._current.id if self._current is not None else None,
+            current.id,
             initial_mode=mode,
             xfoil_exe=xfoil_exe_path(),
             settings_path=xfoil_settings_path(),
@@ -1834,19 +2323,21 @@ class MainWindow(QMainWindow):
     def _open_cp_dialog(self) -> None:
         if self._conn is None:
             return
-        if self._current is None:
-            QMessageBox.information(
-                self, "Pressure coefficient Cp", "Select an airfoil first to draw its Cp distribution."
-            )
+        current = self._require_single_selection("the Cp distribution")
+        if current is None:
+            if not self._selected_airfoils() and self._current is None:
+                QMessageBox.information(
+                    self, "Pressure coefficient Cp", "Select an airfoil first to draw its Cp distribution."
+                )
             return
         try:
-            coords = db.load_coordinates(self._conn, self._current.id)
+            coords = db.load_coordinates(self._conn, current.id)
             geom = normalized_from_selig(coords)
         except Exception as exc:  # noqa: BLE001
             QMessageBox.warning(self, "Pressure coefficient Cp", f"Could not load airfoil coordinates:\n{exc}")
             return
         dialog = CpDialog(
-            self, self._conn, self._current.id, geom,
+            self, self._conn, current.id, geom,
             xfoil_exe=xfoil_exe_path(),
             settings=load_xfoil_settings(xfoil_settings_path()),
         )
@@ -1857,7 +2348,7 @@ class MainWindow(QMainWindow):
         dialog.exec()
         self.statusBar().showMessage(f"XFoil settings saved/confirmed: {xfoil_settings_path()}", 5000)
 
-    def _show_about_dialog(self) -> None:
+    def _show_about_dialog(self) -> None:  # noqa: D401
         """Help -> About Foilcraft, showing the branded splash artwork."""
         dlg = QDialog(self)
         dlg.setWindowTitle("About Foilcraft")
@@ -1898,7 +2389,7 @@ class MainWindow(QMainWindow):
         )
         desc.setWordWrap(True)
         root.addWidget(desc)
-        version = QLabel("Version 1.0.0  ·  Help → About Foilcraft", dlg)
+        version = QLabel(f"Version {APP_VERSION}  ·  Help → About Foilcraft", dlg)
         version.setStyleSheet("color: #667085;")
         root.addWidget(version)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok, dlg)
@@ -1908,9 +2399,12 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------ rib action --
     def _on_rib_clicked(self) -> None:
-        if self._current is not None:
-            self.begin_rib_designer(self._current)
-        else:
+        if self._conn is None:
+            return
+        current = self._require_single_selection("the rib/template designer")
+        if current is not None:
+            self.begin_rib_designer(current)
+        elif not self._selected_airfoils() and self._current is None:
             self.statusBar().showMessage("Select an airfoil first.", 5000)
 
     def begin_rib_designer(self, airfoil: db.AirfoilSummary) -> None:
@@ -1936,6 +2430,11 @@ class MainWindow(QMainWindow):
 
     # --------------------------------------------------------------- cleanup --
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        # Stop a running batch polar job before closing the database.
+        worker = self._batch_worker
+        if worker is not None and worker.isRunning():
+            worker.requestInterruption()
+            worker.wait(3000)
         # Close any modeless polar viewers (and their popped-out chart windows) first.
         for dialog in list(getattr(self, "_polar_viewers", [])):
             try:
