@@ -26,6 +26,7 @@ import sqlite3
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Sequence
 
 # Make `python src/main.py` work without installing the package.
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -148,6 +149,29 @@ BATCH_POLAR_REYNOLDS = 200_000.0
 BATCH_POLAR_ALPHA_START = -8.0
 BATCH_POLAR_ALPHA_END = 13.0
 BATCH_POLAR_ALPHA_STEP = 0.5
+#: Reynolds-number sweep used when the user accepts post-import polar generation.
+IMPORT_POLAR_REYNOLDS: tuple[int, ...] = (
+    30_000,
+    40_000,
+    50_000,
+    60_000,
+    70_000,
+    80_000,
+    90_000,
+    100_000,
+    110_000,
+    120_000,
+    130_000,
+    140_000,
+    150_000,
+    170_000,
+    200_000,
+    250_000,
+    300_000,
+    350_000,
+    400_000,
+    500_000,
+)
 
 RASTER_EXTENSIONS = {".bmp", ".gif", ".tif", ".tiff", ".png", ".jpg", ".jpeg"}
 IMPORT_FILE_FILTER = (
@@ -1594,24 +1618,28 @@ class MainWindow(QMainWindow):
         if not imported:
             return
         if len(imported) == 1:
-            question = "Generate an XFOIL polar for the newly imported airfoil?"
+            question = "Generate XFOIL polars for the newly imported airfoil?"
         else:
             question = (
                 f"Generate XFOIL polars for the {len(imported)} newly imported airfoils?"
             )
+        re_low = min(IMPORT_POLAR_REYNOLDS)
+        re_high = max(IMPORT_POLAR_REYNOLDS)
         answer = QMessageBox.question(
             self,
             "Generate polars",
             question
-            + "\n\nXFoil runs in the background (cancellable) at Re "
-            f"{BATCH_POLAR_REYNOLDS:,.0f}, alpha "
+            + f"\n\nXFoil will run in the background (cancellable) for all "
+            f"{len(IMPORT_POLAR_REYNOLDS)} Reynolds numbers from "
+            f"{re_low:,} to {re_high:,} (alpha "
             f"{BATCH_POLAR_ALPHA_START:g}…{BATCH_POLAR_ALPHA_END:g} "
-            f"step {BATCH_POLAR_ALPHA_STEP:g}.",
+            f"step {BATCH_POLAR_ALPHA_STEP:g}) and save every resulting polar "
+            "to the database.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.Yes,
         )
         if answer == QMessageBox.StandardButton.Yes:
-            self._start_batch_polars(imported)
+            self._start_batch_polars(imported, reynolds_list=IMPORT_POLAR_REYNOLDS)
 
     def _import_file(
         self, path: str | Path | None = None, *, extension: str | None = None
@@ -1846,7 +1874,12 @@ class MainWindow(QMainWindow):
             return
         self._start_batch_polars([a.id for a in missing])
 
-    def _start_batch_polars(self, airfoil_ids: list[int]) -> None:
+    def _start_batch_polars(
+        self,
+        airfoil_ids: list[int],
+        *,
+        reynolds_list: Sequence[float] | None = None,
+    ) -> None:
         if self._conn is None or not airfoil_ids:
             return
         if self._batch_worker is not None and self._batch_worker.isRunning():
@@ -1867,7 +1900,12 @@ class MainWindow(QMainWindow):
             )
             return
         settings = load_xfoil_settings(xfoil_settings_path())
-        total = len(airfoil_ids)
+        re_values = (
+            [float(v) for v in reynolds_list]
+            if reynolds_list is not None
+            else [BATCH_POLAR_REYNOLDS]
+        )
+        total = len(airfoil_ids) * len(re_values)
         progress = QProgressDialog(
             "Preparing batch polar generation…", "Cancel", 0, total, self
         )
@@ -1882,7 +1920,7 @@ class MainWindow(QMainWindow):
             list(airfoil_ids),
             exe,
             settings,
-            reynolds=BATCH_POLAR_REYNOLDS,
+            reynolds_list=re_values,
             alpha_start=BATCH_POLAR_ALPHA_START,
             alpha_end=BATCH_POLAR_ALPHA_END,
             alpha_step=BATCH_POLAR_ALPHA_STEP,
@@ -1897,7 +1935,9 @@ class MainWindow(QMainWindow):
         progress.show()
         worker.start()
 
-    def _on_batch_progress(self, done: int, total: int, name: str) -> None:
+    def _on_batch_progress(
+        self, done: int, total: int, name: str, reynolds: float
+    ) -> None:
         progress = self._batch_progress
         if progress is None:
             return
@@ -1905,10 +1945,11 @@ class MainWindow(QMainWindow):
         progress.setValue(min(max(done, 0), total))
         if done < total:
             progress.setLabelText(
-                f"Computing XFoil polar for {name}  ({done + 1} of {total})…"
+                f"Computing XFoil polar for {name} at Re {reynolds:,.0f}  "
+                f"({done + 1} of {total})…"
             )
         else:
-            progress.setLabelText(f"Finished {done} of {total} airfoil(s).")
+            progress.setLabelText(f"Finished {done} of {total} polar(s).")
 
     def _cancel_batch_polars(self) -> None:
         worker = self._batch_worker
