@@ -196,7 +196,7 @@ def test_xfoil_settings_defaults_roundtrip_and_clamp(tmp_path):
     d = pl.default_xfoil_settings()
     assert d.processing_type == 1 and d.iterations == 10 and d.alpha_step == pytest.approx(0.10)
     assert d.max_alpha_range == pytest.approx(36.0) and d.ncrit == pytest.approx(9.0)
-    assert d.ppar_enabled and d.ppar_n == 80 and d.timeout_s == pytest.approx(60.0)
+    assert d.ppar_enabled and d.ppar_n == 80 and d.timeout_s == pytest.approx(8.0)
     path = tmp_path / "xfoil_settings.json"
     s = pl.XfoilSettings(iterations=150, ncrit=12.0, mach=0.1, timeout_s=25.0, confirm_on_timeout=False)
     pl.save_xfoil_settings(path, s)

@@ -679,7 +679,7 @@ def run_xfoil_polar(
     alpha_step: float = 0.5,
     polar_type: int = 1,
     iterations: int = 50,
-    timeout_s: float = 60.0,
+    timeout_s: float = 8.0,
     airfoil_name: str = "Airfoil",
     workdir: str | Path | None = None,
     vacc: float | None = None,
@@ -761,7 +761,7 @@ def run_xfoil_cp(
     mach: float = 0.0,
     ncrit: float = 9.0,
     iterations: int = 50,
-    timeout_s: float = 45.0,
+    timeout_s: float = 8.0,
     airfoil_name: str = "Airfoil",
     workdir: str | Path | None = None,
 ) -> XfoilCpResult:
@@ -843,7 +843,7 @@ class XfoilSettings:
     ppar_enabled: bool = True
     ppar_n: int = 80
     recompute_data: bool = False
-    timeout_s: float = 60.0
+    timeout_s: float = 8.0
     max_startup_s: float = 6.0
     max_coord_s: float = 5.0
     confirm_on_timeout: bool = True
